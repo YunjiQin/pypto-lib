@@ -1,12 +1,12 @@
-# Reproduce the eight TP8 LM-head push variants
+# Reproduce the TP8 LM-head TMR and HBG comparisons
 
-This experiment runs the full DeepSeek V4.1 Flash LM-head from pypto-lib PR
+The eight TMR variants run the full DeepSeek V4.1 Flash LM-head from pypto-lib PR
 #1854 on eight Ascend 950DT devices. Each owner selects 72 rows of 5120 BF16
 values and sends 720 KiB to each of seven peers. An eight-rank barrier
 precedes row selection. The projection, logits exchange and greedy sampling
 run after the hidden-state gather.
 
-## Environment
+## TMR environment
 
 Use Linux, Git, Python 3.11, CPU PyTorch 2.8.0, the A5 onboard Simpler
 runtime, CANN 9.3.0, PTOAS 0.72 and a working eight-card communication
@@ -14,8 +14,8 @@ domain. The reference machine used driver 25.6.rc3.1. Start in this
 pypto-lib checkout with its Python dependencies and CANN environment active.
 The base pypto-lib commit is `461f1a6154f77afa346818596731bade5f7988be`.
 
-The compiler uses the PyPTO integration snapshot. This TMR replay uses the
-same Simpler revision as the HBG comparison, recorded in
+The compiler uses the PyPTO integration snapshot. Both suites use the
+Simpler gitlink from PyPTO main commit `f148c6f573c6963ba7b36ee744749f5c9fa6372b`, recorded in
 [simpler.pin](../../examples/experiments/tp8_lm_head/simpler.pin).
 From the pypto-lib root, select that runtime after initializing the PyPTO
 submodules and before building or installing either package.
@@ -31,7 +31,7 @@ git -C "$PYPTO_ROOT/runtime" checkout --detach "$simpler_pin"
 cat "$PYPTO_ROOT/runtime/pto_isa.pin"
 ```
 
-This Simpler revision pins PTO-ISA `45435c0624c1d0d056bf38aa60d4f56dc0ef3b6b`.
+This Simpler revision pins PTO-ISA `01439aa71c1affc1751d60efa55324978bcfc533`.
 PyPTO can warn that its original `runtime/` gitlink differs from the working
 tree. The runtime checkout and the installed native binding must both match
 the experiment pin; the runner checks the binding before compiling or capturing. Install PyPTO and Simpler for the
@@ -42,7 +42,7 @@ environment, or add its `python`, `runtime` and `runtime/python` directories to
 to the directory containing `bin/ptoas` and verify the version with
 `"$PTOAS_ROOT/bin/ptoas" --version`.
 
-## Run
+## Run the TMR suite
 
 From the pypto-lib root, run all eight variants with one command:
 
@@ -130,3 +130,86 @@ The [runner](../../examples/experiments/tp8_lm_head/reproduce.py) selects edits 
 Model patches reproduce the original DAG and barrier. The URMA host edit
 separates payload and signal domains. Native patches are applied to freshly
 generated chip sources before assembly and replay.
+
+
+## Reproduce the persistent HBG comparison
+
+The HBG suite uses the full LM-head and golden harness from pypto-lib
+`75d122efabab7e41281429b19dd21e40ec816033`. Both suites use 72 rows per
+rank, eight devices, and the same frozen BF16 inputs. HBG runs row selection,
+hidden-state allgather, fused projection and logits exchange, and logits
+assembly. Each level validates the Torch result and the original hardware
+logits digest. The earlier HBG captures used Simpler `ec5dd4f` through the
+A5 percounter backend. New captures select the unified `host_build_graph`
+runtime and retain the communication windows with persistent mode.
+
+Use a separate PyPTO installation for HBG. From the reproduction branch:
+
+```bash
+git clone https://github.com/hw-native-sys/pypto.git ../pypto-tp8-hbg
+git -C ../pypto-tp8-hbg checkout --detach f148c6f573c6963ba7b36ee744749f5c9fa6372b
+git -C ../pypto-tp8-hbg submodule update --init --recursive
+export PYPTO_ROOT="$(cd ../pypto-tp8-hbg && pwd)"
+test "$(git -C "$PYPTO_ROOT/runtime" rev-parse HEAD)" = "$(cat examples/experiments/tp8_lm_head/simpler.pin)"
+git -C "$PYPTO_ROOT" apply "$PWD/examples/experiments/tp8_lm_head/hbg/ccu-runtime.patch"
+```
+
+The CCU patch applies to this dedicated PyPTO checkout. Upstream at
+`f148c6f` emits the native modules and rank registrations but stops at CHIP
+assembly and submission. The patch enables module packaging and forwards
+each worker's bindings for ordinary and profiled dispatches. It contains the
+three Python-file changes from [the CCU runtime integration](https://github.com/YunjiQin/pypto/commit/fe4e37541ef8b12f2a1b8e375abc8d88b84bee27).
+MTE-only runs can use the unmodified PyPTO checkout.
+
+Build and select this PyPTO, its A5 Simpler runtime and PTOAS v0.79 using the
+[installation guide](../get-started/installation.md). Install OR-Tools in the
+same Python environment for the perf-ideal solver. The runner exports the
+historical model, golden harness and perf-ideal scripts from Git into the
+output directory. If the commit is absent locally, it fetches the pinned
+source into a temporary bare repository.
+
+```bash
+python examples/experiments/tp8_lm_head/reproduce_hbg.py run --out build_output/tp8-hbg
+```
+
+| HBG variant | Hidden-state transfer |
+| --- | --- |
+| `mte-original` | 64 blocks, 8-row stripes interleaved across ranks |
+| `mte-24x3` | 24 blocks, one put per 24-row slice, 3-row pipeline, rank-major |
+| `mte-24x3-interleaved` | Same transfers with 24-row stripes interleaved across ranks |
+| `mte-pipeline` | One 72-row put per remote peer, two 32 KiB stages, 24 local copies |
+| `ccu-sched` | Native PyPTO CCU BF16 allgather, scheduler mode |
+| `ccu-ms` | Same CCU allgather, MS mode |
+
+The HBG command accepts the same `prepare`, `capture`, `analyze`, `--fixture`,
+`--variants` and `--device` options as the TMR command. For example:
+
+```bash
+script=examples/experiments/tp8_lm_head/reproduce_hbg.py
+out=build_output/tp8-hbg-pair
+python "$script" prepare --out "$out" --variants mte-original ccu-sched
+python "$script" capture --out "$out" --variants mte-original ccu-sched
+python "$script" analyze --out "$out" --variants mte-original ccu-sched
+```
+
+The L4 captures supply rank-local allgather time from the earliest push block
+start to hidden-state wait end, or from CCU wrapper start to the scheduler's
+`defer_signal_ready` observation. The lowest of eight elapsed times selects
+the allgather rank. The uncompressed `<variant>-barrier.perfetto.json` aligns
+each card at the end of its device-side start barrier. Raw L4 captures can
+use several GB per variant. They retain the detailed scheduler records under
+`<variant>/level4/runtime/dfx_outputs/`. To render those lanes for one rank:
+
+```bash
+rank=(build_output/tp8-hbg/mte-original/level4/runtime/dfx_outputs/session-*/run-*/rank0/d0)
+python -m simpler_setup.tools.swimlane_converter "$rank/chip_swimlane_records.json" \
+  --deps-json "$rank/deps.json" --func-names "$rank/name_map.json" -o build_output/rank0-l4.perfetto.json
+```
+
+The full LM-head uses a separate L1 capture and the lib perf-ideal solver
+with `tp8_start_barrier` excluded and signal clearing included. Its fastest
+rank is selected independently. `summary.csv` and `<variant>/ranks.csv`
+record the rank-local results. For MTE, the ideal interval to wait end
+includes push and wait, with notify and wait eligible to run in parallel.
+For CCU, the worker-only ideal contains the wrapper duration. The async
+transfer has no L1 worker duration, so its ideal completion time is left empty.

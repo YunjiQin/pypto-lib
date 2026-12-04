@@ -1,0 +1,181 @@
+--- a/lm_head.py
++++ b/lm_head.py
+@@ -110,8 +110,8 @@
+     panel_row = (tp_rank * VOCAB_PER_TP + column) * selected_rows // column_tile
+     for offset in pl.range(0, lane_rows, HIDDEN_OWNER_ROW_TILE):
+         stripe = row + lane * lane_rows + offset
+-        owner = stripe // HIDDEN_OWNER_ROW_TILE % LM_HEAD_TP_SIZE
+-        owner_row = stripe // (HIDDEN_OWNER_ROW_TILE * LM_HEAD_TP_SIZE) * HIDDEN_OWNER_ROW_TILE
++        owner = stripe // num_rows
++        owner_row = stripe % num_rows
+         block = pl.tile.slice(panel, [HIDDEN_OWNER_ROW_TILE, column_tile], [offset, 0])
+         value = pl.cast(block, pl.BF16, mode="rint")
+         pld.tile.remote_store(value, panel_view, group_base + owner, [panel_row + owner_row, 0])
+@@ -130,7 +130,7 @@
+     seed = pl.tile.create([row_tile, column_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
+     acc = pl.set_validshape(seed, rows, column_tile)
+     for k in pl.pipeline(0, D, LM_HEAD_PUSH_MULTI_L1_K_TILE, stage=4):
+-        a = pl.load(hidden, [row, k], [row_tile, LM_HEAD_PUSH_MULTI_L1_K_TILE],
++        a = pl.load(pl.tensor.view(hidden, [GROUP_LOGIT_ROWS, D]), [row, k], [row_tile, LM_HEAD_PUSH_MULTI_L1_K_TILE],
+                     valid_shape=[rows, LM_HEAD_PUSH_MULTI_L1_K_TILE], target_memory=pl.Mem.Mat)
+         b = pl.load(
+             weight, [k, column], [LM_HEAD_PUSH_MULTI_L1_K_TILE, column_tile],
+@@ -160,7 +160,7 @@
+ ) -> pl.Tuple[pl.Tile, pl.Tile]:
+     k = step % (D // k_tile) * k_tile
+     column = (worker + step // (D // k_tile) * 32) * LM_HEAD_N_TILE
+-    a = pl.load(hidden, [row, k], [row_tile, k_tile],
++    a = pl.load(pl.tensor.view(hidden, [GROUP_LOGIT_ROWS, D]), [row, k], [row_tile, k_tile],
+                 valid_shape=[rows, k_tile], target_memory=pl.Mem.Mat)
+     b = pl.load(
+         weight, [k, column], [k_tile, LM_HEAD_N_TILE],
+@@ -198,7 +198,6 @@
+     tp_rank: pl.Scalar[pl.INT32],
+     group_base: pl.Scalar[pl.INT32],
+     dispatch_ready: pl.Scalar[pl.TASK_ID],
+-    dispatch_notified: pl.Scalar[pl.TASK_ID],
+     selected_rows: pl.Scalar[pl.INDEX],
+     num_rows: pl.constexpr,
+     row_tile: pl.constexpr,
+@@ -207,7 +206,7 @@
+     fifo_bytes: pl.constexpr,
+ ) -> pl.Scalar[pl.TASK_ID]:
+     with pl.spmd(
+-        32, name_hint="lm_head_matmul_push", deps=[dispatch_ready, dispatch_notified],
++        32, name_hint="lm_head_matmul_push", deps=[dispatch_ready],
+     ) as logits_pushed:
+         # Each AIV receives half the FP32 rows and publishes its BF16 stripes.
+         peer = pl.import_peer_buffer(name="projection_panels")
+@@ -461,7 +460,7 @@
+                     acc_tail = pl.set_validshape(seed_tail, group_rows, LM_HEAD_TAIL_TILE)
+                     for k in pl.pipeline(0, D, LM_HEAD_PUSH_L1_K_TILE, stage=2):
+                         a_tail = pl.load(
+-                            hidden, [row, k], [row_tile, LM_HEAD_PUSH_L1_K_TILE],
++                            pl.tensor.view(hidden, [GROUP_LOGIT_ROWS, D]), [row, k], [row_tile, LM_HEAD_PUSH_L1_K_TILE],
+                             valid_shape=[group_rows, LM_HEAD_PUSH_L1_K_TILE], target_memory=pl.Mem.Mat,
+                         )
+                         b_tail = pl.load(
+@@ -532,7 +531,8 @@
+     lm_head_weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+     logit_row_indices: pl.Tensor,
+     logits: pl.Tensor,
+-    hidden_window: pld.DistributedTensor,
++    selected_hidden: pld.DistributedTensor[[1, MAX_LOGIT_ROWS * D], pl.BF16],
++    hidden_window: pld.DistributedTensor[[LM_HEAD_TP_SIZE, MAX_LOGIT_ROWS * D], pl.BF16],
+     hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+     logits_window: pld.DistributedTensor,
+     logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+@@ -544,7 +544,6 @@
+     group_base = rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE
+     tp_rank = rank % LM_HEAD_TP_SIZE
+     selected_rows = pl.tensor.dim(logits, 0)
+-    selected_hidden = pl.create_tensor([selected_rows, D], dtype=pl.BF16)
+     with pl.at(level=pl.Level.CORE_GROUP, name_hint="tp8_start_barrier", allow_early_resolve=False) as start_ready:
+         logits_done = pld.tensor.barrier(logits_done)
+     with pl.spmd(64, name_hint="lm_head_select_rows", deps=[start_ready]) as selected_ready:
+@@ -555,42 +554,12 @@
+             selected = pl.full([1, D], dtype=pl.BF16, value=0.0)
+             if source_raw >= 0:
+                 selected = hidden_states[source:source + 1, :]
+-            selected_hidden[row:row + 1, :] = selected
++            selected_hidden[0:1, row * D:(row + 1) * D] = selected
+     if LM_HEAD_TP_SIZE == 1:
+         lm_head_project(selected_hidden, lm_head_weight, logits)
+     else:
+         pl.static_assert(num_rows % HIDDEN_OWNER_ROW_TILE == 0, "LM-head owner rows must fill complete interleaved stripes")
+-        row_tiles = selected_rows // HIDDEN_OWNER_ROW_TILE
+-        transfer_count = LM_HEAD_TP_SIZE * row_tiles
+-        push_workers = pl.max(1, pl.min(64, transfer_count))
+-        # Consecutive workers send the same row stripe to different peers.
+-        with pl.spmd(push_workers, name_hint="lm_head_dispatch_push", deps=[selected_ready]) as dispatch_pushed:
+-            worker = pl.tile.get_block_idx()
+-            for tile in pl.range(worker, transfer_count, 64):
+-                peer = (tp_rank + tile % LM_HEAD_TP_SIZE) % LM_HEAD_TP_SIZE
+-                stripe = tile // LM_HEAD_TP_SIZE
+-                row = stripe * HIDDEN_OWNER_ROW_TILE
+-                destination = (stripe * LM_HEAD_TP_SIZE + tp_rank) * HIDDEN_OWNER_ROW_TILE
+-                pld.tensor.put(
+-                    hidden_window, peer=group_base + peer, src=selected_hidden, dst_offsets=[destination, 0],
+-                    src_offsets=[row, 0], shape=[HIDDEN_OWNER_ROW_TILE, D], chunk_rows=HIDDEN_PUSH_CHUNK_TILE,
+-                    chunk_cols=D, pipeline=True,
+-                )
+-        with pl.spmd(LM_HEAD_TP_SIZE, name_hint="lm_head_dispatch_notify", deps=[dispatch_pushed]) as dispatch_notified:
+-            peer = pl.tile.get_block_idx()
+-            if peer != tp_rank:
+-                pld.system.notify(
+-                    hidden_done, peer=group_base + peer, offsets=[tp_rank, 0], value=64, op=pld.NotifyOp.AtomicAdd,
+-                )
+-
+-        # Wait after all local hidden-row publishes complete.
+-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="lm_head_dispatch_wait", deps=[dispatch_pushed], no_dep_args=[hidden_done], allow_early_resolve=False) as dispatch_ready:
+-            for owner_tp in pl.range(LM_HEAD_TP_SIZE):
+-                if owner_tp != tp_rank:
+-                    pld.system.wait(
+-                        signal=hidden_done, offsets=[owner_tp, 0], expected=pl.cast(64, pl.INT32),
+-                        cmp=pld.WaitCmp.Ge,
+-                    )
++        hidden_window = pld.tensor.allgather(selected_hidden, hidden_window, hidden_done, engine=pld.CommEngine.CCU)
+
+         project_tp_rank = pl.cast(tp_rank, pl.INT32)
+         project_group_base = pl.cast(group_base, pl.INT32)
+@@ -600,13 +569,13 @@
+         if wide_bands < bands:
+             logits_pushed = _lm_head_project_push(
+                 hidden_window, lm_head_weight, logits_window, project_tp_rank, project_group_base,
+-                dispatch_ready, dispatch_notified, selected_rows, num_rows, LM_HEAD_PUSH_WIDE_M_TILE, True,
++                selected_ready, selected_rows, num_rows, LM_HEAD_PUSH_WIDE_M_TILE, True,
+                 LM_HEAD_PUSH_WIDE_SLOT_BYTES, LM_HEAD_PUSH_WIDE_FIFO_BYTES,
+             )
+         else:
+             logits_pushed = _lm_head_project_push(
+                 hidden_window, lm_head_weight, logits_window, project_tp_rank, project_group_base,
+-                dispatch_ready, dispatch_notified, selected_rows, num_rows, _lm_head_push_row_tile(num_rows),
++                selected_ready, selected_rows, num_rows, _lm_head_push_row_tile(num_rows),
+                 LM_HEAD_TP_SIZE * num_rows > LM_HEAD_PUSH_M_TILE,
+                 LM_HEAD_PUSH_SLOT_BYTES, LM_HEAD_PUSH_FIFO_BYTES,
+             )
+@@ -722,7 +691,8 @@
+     lm_head_weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+     logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+-    hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
++    selected_hidden: pl.InOut[pld.DistributedTensor[[1, MAX_LOGIT_ROWS * D], pl.BF16]],
++    hidden_window: pl.InOut[pld.DistributedTensor[[LM_HEAD_TP_SIZE, MAX_LOGIT_ROWS * D], pl.BF16]],
+     hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+     logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.BF16],
+     logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+@@ -732,7 +702,7 @@
+     hidden_states.bind_dynamic(0, T_DYN)
+     lm_head(
+         hidden_states, lm_head_weight, logit_row_indices, logits,
+-        hidden_window, hidden_done, logits_window, logits_done,
++        selected_hidden, hidden_window, hidden_done, logits_window, logits_done,
+         rank, MAX_LOGIT_ROWS,
+     )
+     clear_lm_head_signals(logits, hidden_done, logits_done)
+@@ -748,20 +718,22 @@
+ ):
+     # Windows are group-local: hidden_window holds one row slot per group member,
+     # and every card receives only its own full-vocabulary logits.
++    source_buf = pld.alloc_window_buffer(MAX_LOGIT_ROWS * D * 2)
+     hidden_window_buf = pld.alloc_window_buffer(GROUP_LOGIT_ROWS * D * 2)
+     logits_window_buf = pld.alloc_window_buffer(MAX_LOGIT_ROWS * VOCAB * 2)
+     hidden_done_buf = pld.alloc_window_buffer(LM_HEAD_TP_SIZE * 4)
+     logits_done_buf = pld.alloc_window_buffer(LM_HEAD_TP_SIZE * 4)
+
+-    for r in pl.range(pld.world_size()):
+-        hidden_window = pld.window(hidden_window_buf, [GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
++    for r in pl.range(WORLD_SIZE):
++        source = pld.window(source_buf, [1, MAX_LOGIT_ROWS * D], dtype=pl.BF16)
++        hidden_window = pld.window(hidden_window_buf, [LM_HEAD_TP_SIZE, MAX_LOGIT_ROWS * D], dtype=pl.BF16)
+         hidden_done = pld.window(hidden_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+         logits_window = pld.window(logits_window_buf, [MAX_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
+         logits_done = pld.window(logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+         l2_lm_head(
+             hidden_states[r], lm_head_weight[r], logit_row_indices[r], logits[r],
+-            hidden_window, hidden_done, logits_window, logits_done, r, device=r,
++            source, hidden_window, hidden_done, logits_window, logits_done, r, device=r,
+         )
+
+
+ def golden_lm_head(tensors):

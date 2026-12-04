@@ -61,7 +61,7 @@ def digest(tensor):
     return hashlib.sha256(memoryview(data).cast("B")).hexdigest()
 
 
-def model_call(entry, devices):
+def model_call(entry, devices, model_dir=MODEL):
     # The model reads TP/DP and row count at import time. Use its actual CLI to
     # obtain the first (full LM-head) call, before its separate TP1 sample test.
     class FoundCall(Exception):
@@ -70,7 +70,7 @@ def model_call(entry, devices):
     def collect(**kwargs):
         raise FoundCall(kwargs)
 
-    sys.path.insert(0, str(MODEL))
+    sys.path.insert(0, str(model_dir))
     argv = [
         str(entry),
         "-p",
@@ -98,13 +98,16 @@ def model_call(entry, devices):
     raise RuntimeError("LM-head entry did not issue a golden.run call")
 
 
-def fixture_directory(out, existing):
+def fixture_directory(out, existing, model_dir=MODEL, *, logits_only=False):
+    expected_files = {
+        name: sha for name, sha in FIXTURE.items() if not (logits_only and "sampled_ids" in name)
+    }
     if existing:
         directory = existing.resolve()
     else:
         work = out / "fixture"
         work.mkdir()
-        call = model_call(MODEL / "lm_head.py", "0,1,2,3,4,5,6,7")
+        call = model_call(model_dir / "lm_head.py", "0,1,2,3,4,5,6,7", model_dir)
         specs = call["specs"]
         for spec in specs:
             spec.direction = "out" if spec.name in BASELINE_OUTPUT else "in"
@@ -112,19 +115,19 @@ def fixture_directory(out, existing):
         tensors, scalars = runner._prepare_inputs(specs, specs, [], None, work)
         runner._compute_golden(specs, specs, scalars, tensors, work, None, call["golden_fn"])
         directory = work / "data"
-    for name, expected in FIXTURE.items():
+    for name, expected in expected_files.items():
         tensor = torch.load(directory / name, weights_only=True, map_location="cpu", mmap=True)
         if digest(tensor) != expected:
             raise ValueError(f"{name}: fixture payload differs from the seed-1854 reference")
     (out / "fixture.path").write_text(str(directory) + "\n")
 
 
-def apply_edit(directory, name):
+def apply_edit(directory, name, patches=PATCHES):
     # The targets are scratch sources and JIT files, including when --out is
     # inside a worktree. Keep Git from discovering or editing a parent checkout.
     env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(directory.parent))
     subprocess.run(
-        ["git", "apply", "--no-index", "--ignore-space-change", str(PATCHES / f"{name}.patch")],
+        ["git", "apply", "--no-index", "--ignore-space-change", str(patches / f"{name}.patch")],
         cwd=directory,
         env=env,
         check=True,

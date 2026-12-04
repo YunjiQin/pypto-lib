@@ -1,0 +1,44 @@
+--- a/lm_head.py
++++ b/lm_head.py
+@@ -110,8 +110,8 @@
+     panel_row = (tp_rank * VOCAB_PER_TP + column) * selected_rows // column_tile
+     for offset in pl.range(0, lane_rows, HIDDEN_OWNER_ROW_TILE):
+         stripe = row + lane * lane_rows + offset
+-        owner = stripe // HIDDEN_OWNER_ROW_TILE % LM_HEAD_TP_SIZE
+-        owner_row = stripe // (HIDDEN_OWNER_ROW_TILE * LM_HEAD_TP_SIZE) * HIDDEN_OWNER_ROW_TILE
++        owner = stripe // num_rows
++        owner_row = stripe % num_rows
+         block = pl.tile.slice(panel, [HIDDEN_OWNER_ROW_TILE, column_tile], [offset, 0])
+         value = pl.cast(block, pl.BF16, mode="rint")
+         pld.tile.remote_store(value, panel_view, group_base + owner, [panel_row + owner_row, 0])
+@@ -560,22 +560,15 @@
+         lm_head_project(selected_hidden, lm_head_weight, logits)
+     else:
+         pl.static_assert(num_rows % HIDDEN_OWNER_ROW_TILE == 0, "LM-head owner rows must fill complete interleaved stripes")
+-        row_tiles = selected_rows // HIDDEN_OWNER_ROW_TILE
+-        transfer_count = LM_HEAD_TP_SIZE * row_tiles
+-        push_workers = pl.max(1, pl.min(64, transfer_count))
+-        # Consecutive workers send the same row stripe to different peers.
+-        with pl.spmd(push_workers, name_hint="lm_head_dispatch_push", deps=[selected_ready]) as dispatch_pushed:
++        with pl.spmd(LM_HEAD_TP_SIZE * (MAX_LOGIT_ROWS // 24), name_hint="lm_head_dispatch_push", deps=[selected_ready]) as dispatch_pushed:
+             worker = pl.tile.get_block_idx()
+-            for tile in pl.range(worker, transfer_count, 64):
+-                peer = (tp_rank + tile % LM_HEAD_TP_SIZE) % LM_HEAD_TP_SIZE
+-                stripe = tile // LM_HEAD_TP_SIZE
+-                row = stripe * HIDDEN_OWNER_ROW_TILE
+-                destination = (stripe * LM_HEAD_TP_SIZE + tp_rank) * HIDDEN_OWNER_ROW_TILE
+-                pld.tensor.put(
+-                    hidden_window, peer=group_base + peer, src=selected_hidden, dst_offsets=[destination, 0],
+-                    src_offsets=[row, 0], shape=[HIDDEN_OWNER_ROW_TILE, D], chunk_rows=HIDDEN_PUSH_CHUNK_TILE,
+-                    chunk_cols=D, pipeline=True,
+-                )
++            peer = (tp_rank + worker % LM_HEAD_TP_SIZE) % LM_HEAD_TP_SIZE
++            row = worker // LM_HEAD_TP_SIZE * 24
++            destination = tp_rank * MAX_LOGIT_ROWS + row
++            pld.tensor.put(
++                hidden_window, peer=group_base + peer, src=selected_hidden, dst_offsets=[destination, 0],
++                src_offsets=[row, 0], shape=[24, D], chunk_rows=3, chunk_cols=D, pipeline=True,
++            )
+         with pl.spmd(LM_HEAD_TP_SIZE, name_hint="lm_head_dispatch_notify", deps=[dispatch_pushed]) as dispatch_notified:
+             peer = pl.tile.get_block_idx()
+             if peer != tp_rank:

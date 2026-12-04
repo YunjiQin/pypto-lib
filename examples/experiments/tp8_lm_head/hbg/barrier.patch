@@ -1,0 +1,13 @@
+--- a/lm_head.py
++++ b/lm_head.py
+@@ -545,7 +545,9 @@
+     tp_rank = rank % LM_HEAD_TP_SIZE
+     selected_rows = pl.tensor.dim(logits, 0)
+     selected_hidden = pl.create_tensor([selected_rows, D], dtype=pl.BF16)
+-    with pl.spmd(64, name_hint="lm_head_select_rows") as selected_ready:
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="tp8_start_barrier", allow_early_resolve=False) as start_ready:
++        logits_done = pld.tensor.barrier(logits_done)
++    with pl.spmd(64, name_hint="lm_head_select_rows", deps=[start_ready]) as selected_ready:
+         block = pl.tile.get_block_idx()
+         for row in pl.range(block, selected_rows, 64):
+             source_raw = pl.read(logit_row_indices, [row])

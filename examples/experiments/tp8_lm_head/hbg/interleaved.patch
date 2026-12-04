@@ -1,0 +1,22 @@
+--- a/lm_head.py
++++ b/lm_head.py
+@@ -110,8 +110,8 @@
+     panel_row = (tp_rank * VOCAB_PER_TP + column) * selected_rows // column_tile
+     for offset in pl.range(0, lane_rows, HIDDEN_OWNER_ROW_TILE):
+         stripe = row + lane * lane_rows + offset
+-        owner = stripe // num_rows
+-        owner_row = stripe % num_rows
++        owner = stripe // 24 % LM_HEAD_TP_SIZE
++        owner_row = stripe // (24 * LM_HEAD_TP_SIZE) * 24 + stripe % 24
+         block = pl.tile.slice(panel, [HIDDEN_OWNER_ROW_TILE, column_tile], [offset, 0])
+         value = pl.cast(block, pl.BF16, mode="rint")
+         pld.tile.remote_store(value, panel_view, group_base + owner, [panel_row + owner_row, 0])
+@@ -564,7 +564,7 @@
+             worker = pl.tile.get_block_idx()
+             peer = (tp_rank + worker % LM_HEAD_TP_SIZE) % LM_HEAD_TP_SIZE
+             row = worker // LM_HEAD_TP_SIZE * 24
+-            destination = tp_rank * MAX_LOGIT_ROWS + row
++            destination = (worker // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE + tp_rank) * 24
+             pld.tensor.put(
+                 hidden_window, peer=group_base + peer, src=selected_hidden, dst_offsets=[destination, 0],
+                 src_offsets=[row, 0], shape=[24, D], chunk_rows=3, chunk_cols=D, pipeline=True,
