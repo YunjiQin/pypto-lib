@@ -14,8 +14,9 @@ domain. The reference machine used driver 25.6.rc3.1. Start in this
 pypto-lib checkout with its Python dependencies and CANN environment active.
 The base pypto-lib commit is `461f1a6154f77afa346818596731bade5f7988be`.
 
-The compiler uses the PyPTO integration snapshot. The runtime uses a fixed
-commit from Simpler main, recorded in [simpler.pin](../../examples/experiments/tp8_lm_head/simpler.pin).
+The compiler uses the PyPTO integration snapshot. This TMR replay uses the
+same Simpler revision as the HBG comparison, recorded in
+[simpler.pin](../../examples/experiments/tp8_lm_head/simpler.pin).
 From the pypto-lib root, select that runtime after initializing the PyPTO
 submodules and before building or installing either package.
 
@@ -74,6 +75,7 @@ payloads, including the Torch reference outputs.
 
 ## Variants and reference captures
 
+The reference captures below used Simpler `b0ebc8d`.
 All times below are in microseconds. The rank maximum estimates simultaneous
 block start by taking the longest push block per rank; the table reports the
 median of those eight maxima. Worker span includes the actual stagger between
